@@ -27,6 +27,7 @@ import (
 	"tailscale.com/envknob"
 	"tailscale.com/health"
 	"tailscale.com/net/netmon"
+	"tailscale.com/net/splittunnel"
 	"tailscale.com/tsconst"
 	"tailscale.com/types/logger"
 	"tailscale.com/types/opt"
@@ -79,6 +80,11 @@ type linuxRouter struct {
 
 	cmd commandRunner
 	nfr linuxfw.NetfilterRunner
+
+	// splitTunnel manages application-based split tunneling (excluding
+	// selected processes from the tunnel via a cgroup + bypass mark). It is
+	// nil when the feature is disabled or unsupported on this system.
+	splitTunnel splittunnel.Manager
 
 	mu                sync.Mutex
 	addrs             map[netip.Prefix]bool
@@ -171,6 +177,17 @@ func newUserspaceRouterAdvanced(logf logger.Logf, tunname string, netMon *netmon
 	r.v6Available = linuxfw.CheckIPv6(r.logf) == nil
 
 	r.fixupWSLMTU()
+
+	// Application-based split tunneling is opt-in via an environment knob. The
+	// Manager only programs OS state once Up() calls Enable(); constructing it
+	// here just validates that the system supports it (cgroup v2).
+	if envknob.Bool("TS_SPLIT_TUNNEL") {
+		if stm, err := splittunnel.New(r.logf); err != nil {
+			r.logf("split tunneling requested but unavailable: %v", err)
+		} else {
+			r.splitTunnel = stm
+		}
+	}
 
 	return r, nil
 }
@@ -360,6 +377,12 @@ func (r *linuxRouter) Up() error {
 	if err := r.upInterface(); err != nil {
 		return fmt.Errorf("bringing interface up: %w", err)
 	}
+	if r.splitTunnel != nil {
+		if err := r.splitTunnel.Enable(); err != nil {
+			// Non-fatal: the tunnel still works, just without split tunneling.
+			r.logf("warning: could not enable split tunneling: %v", err)
+		}
+	}
 
 	return nil
 }
@@ -372,6 +395,12 @@ func (r *linuxRouter) Close() error {
 		r.unregNetMon()
 	}
 	r.eventClient.Close()
+
+	if r.splitTunnel != nil {
+		if err := r.splitTunnel.Close(); err != nil {
+			r.logf("warning: failed to tear down split tunneling: %v", err)
+		}
+	}
 
 	// Clean up connmark rules
 	if err := r.nfr.DelConnmarkSaveRule(); err != nil {

@@ -309,6 +309,7 @@ change in the future.
 			configureHostCmd(),
 			systrayCmd,
 			appcRoutesCmd,
+			splitTunnelCmd,
 			waitCmd,
 		),
 		FlagSet: rootfs,
