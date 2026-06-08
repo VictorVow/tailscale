@@ -119,3 +119,81 @@ Modified:
   `status` output render correctly.
 - Not yet validated: a live, root, on-host end-to-end test confirming excluded
   traffic bypasses an active exit node.
+
+## 2. Add minimal desktop GUI for Linux split tunneling
+
+A small desktop GUI for the split tunneling feature from section 1, modeled on
+Mullvad VPN's Linux split-tunneling screen. It is **launch-first**: it lists
+installed applications and lets you launch one so its traffic bypasses the
+Tailscale tunnel (and any exit node), and it shows the processes currently
+excluded with a control to return them to the tunnel.
+
+### How it works
+
+The GUI is a single HTML/CSS/JS page rendered in a native window via
+[`github.com/webview/webview_go`][webview] (webkit2gtk). It runs as the normal
+user and drives the existing backend directly — no new daemon/LocalAPI plumbing:
+
+- **List apps** — parses freedesktop `.desktop` files under the XDG data dirs.
+- **Launch excluded** — runs `tailscale-exclude <app>` (the setuid-root helper
+  from section 1), which places the new process in the
+  `/sys/fs/cgroup/tailscale-exclude` cgroup that `tailscaled` marks.
+- **Excluded now** — reads `/sys/fs/cgroup/tailscale-exclude/cgroup.procs` and
+  maps PIDs to names via `/proc/<pid>/comm`.
+- **Stop excluding** — runs `pkexec tailscale split-tunnel remove <pid>`
+  (polkit prompt), since returning a process to the tunnel needs root.
+- **Find another app…** — a `zenity`/`kdialog` file chooser to launch an
+  arbitrary binary excluded.
+
+When split tunneling is not active (the cgroup is absent because `tailscaled`
+was not started with `TS_SPLIT_TUNNEL=1`) or the `tailscale-exclude` helper is
+not installed, the window shows an explanatory panel instead of the app list,
+mirroring Mullvad's "unsupported" message.
+
+### Files
+
+New:
+
+- `feature/splittunnel/appscan/appscan.go` — pure-Go, cgo-free, unit-testable
+  discovery: `.desktop` parsing (`InstalledApps`, `ParseDesktopEntry`,
+  field-code stripping), `Exec`→argv via `go-shellquote` (`ParseExec`), and the
+  excluded-process reader (`ExcludedProcs`).
+- `feature/splittunnel/appscan/appscan_test.go` — table tests for the above.
+- `cmd/tailscale-splittunnel/tailscale-splittunnel.go` — the webview app
+  (Linux); binds `stStatus`/`stApps`/`stExcluded`/`stLaunch`/
+  `stBrowseAndLaunch`/`stStopExcluding` to the JS UI.
+- `cmd/tailscale-splittunnel/tailscale-splittunnel_other.go` — non-Linux stub.
+- `cmd/tailscale-splittunnel/ui.html` — embedded Mullvad-style UI (search,
+  app list, "Find another app…", "Excluded now" list, inactive panel).
+- `cmd/tailscale-splittunnel/README.md` — prerequisites and usage.
+
+Modified:
+
+- `go.mod` / `go.sum` — added `github.com/webview/webview_go`. This affects only
+  the new optional GUI binary; the `tailscale`/`tailscaled` binaries and their
+  `depaware.txt` are unchanged (they don't import it).
+
+### Build prerequisites
+
+The GUI uses cgo + webkit2gtk: a C toolchain with `CGO_ENABLED=1`,
+`pkg-config`, and `libwebkit2gtk-4.1-dev` (or `-4.0-dev`). The `appscan`
+package has no such requirement and builds/tests anywhere. Optional runtime
+helpers: `zenity`/`kdialog` (file chooser) and `pkexec` (stop excluding); the
+GUI degrades gracefully without them.
+
+### Verification
+
+- `go build`/`go test`/`go vet` pass for `feature/splittunnel/appscan` on the
+  plain dev host (no webkit needed).
+- The Linux GUI was compiled as a real cgo binary and `go vet`-checked inside a
+  Nix devshell providing `pkg-config` + `webkitgtk_4_1` (with a small
+  `webkit2gtk-4.0`→`4.1` pkg-config shim, since webview_go requests the 4.0
+  name). It also ran headlessly under `xvfb`: GTK, WebKit and the JS engine
+  initialize and all six webview bindings register without error.
+- The non-Linux stub cross-compiles for `darwin` and `windows`.
+- Not yet validated: full interactive end-to-end on a real Linux desktop with
+  `tailscaled` running `TS_SPLIT_TUNNEL=1` and the setuid `tailscale-exclude`
+  helper installed (launch an app, confirm it appears in "Excluded now" and its
+  traffic bypasses an exit node, then "Stop" it).
+
+[webview]: https://github.com/webview/webview_go

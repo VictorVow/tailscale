@@ -147,6 +147,8 @@ require (
 	tailscale.com/client/tailscale/v2 v2.9.0
 )
 
+require github.com/webview/webview_go v0.0.0-20240831120633-6173450d4dd6
+
 require (
 	9fans.net/go v0.0.8-0.20250307142834-96bdba94b63f // indirect
 	al.essio.dev/pkg/shellescape v1.5.1 // indirect

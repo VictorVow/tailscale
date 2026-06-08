@@ -1,0 +1,211 @@
+<!--
+ Copyright (c) Tailscale Inc & contributors
+ SPDX-License-Identifier: BSD-3-Clause
+-->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tailscale Split Tunneling</title>
+<style>
+  :root {
+    --bg: #1e1f24;
+    --panel: #2a2d34;
+    --panel-hover: #343842;
+    --text: #e7e9ee;
+    --muted: #9aa0ad;
+    --accent: #4f8cff;
+    --danger: #e0584f;
+    --border: #3a3e47;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%;
+    background: var(--bg); color: var(--text);
+    font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  body { display: flex; flex-direction: column; padding: 16px; gap: 12px; }
+  h1 { font-size: 17px; margin: 0; font-weight: 600; }
+  .desc { color: var(--muted); font-size: 13px; margin: 0; }
+  input[type="search"] {
+    width: 100%; padding: 9px 11px; border-radius: 8px;
+    border: 1px solid var(--border); background: var(--panel); color: var(--text);
+    outline: none;
+  }
+  input[type="search"]:focus { border-color: var(--accent); }
+  .list { flex: 1; overflow-y: auto; border: 1px solid var(--border);
+    border-radius: 8px; background: var(--panel); min-height: 80px; }
+  .row {
+    display: flex; align-items: center; gap: 10px;
+    padding: 9px 12px; cursor: pointer; border-bottom: 1px solid var(--border);
+    user-select: none;
+  }
+  .row:last-child { border-bottom: none; }
+  .row:hover { background: var(--panel-hover); }
+  .glyph { width: 18px; text-align: center; opacity: .85; }
+  .name { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .empty { padding: 16px; color: var(--muted); text-align: center; }
+  button {
+    border: 1px solid var(--border); background: var(--panel); color: var(--text);
+    padding: 9px 12px; border-radius: 8px; cursor: pointer; font-size: 13px;
+  }
+  button:hover { background: var(--panel-hover); }
+  button.primary { border-color: var(--accent); }
+  .section-title { font-size: 12px; text-transform: uppercase; letter-spacing: .04em;
+    color: var(--muted); margin: 2px 0; }
+  .excluded { display: flex; flex-direction: column; gap: 6px; max-height: 150px; overflow-y: auto; }
+  .erow { display: flex; align-items: center; gap: 10px; padding: 7px 11px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 8px; }
+  .erow .name { font-size: 13px; }
+  .erow .pid { color: var(--muted); font-size: 12px; }
+  .stop { color: var(--danger); border-color: var(--danger); padding: 4px 10px; }
+  .inactive { background: var(--panel); border: 1px solid var(--border);
+    border-radius: 8px; padding: 18px; color: var(--muted); }
+  .toast {
+    position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%);
+    background: #000a; border: 1px solid var(--border); border-radius: 8px;
+    padding: 8px 14px; font-size: 13px; max-width: 90%; opacity: 0;
+    transition: opacity .2s; pointer-events: none;
+  }
+  .toast.show { opacity: 1; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+  <h1>Split tunneling</h1>
+  <p class="desc">Click an app to launch it. Its traffic will bypass Tailscale
+    (and any exit node) until you close it.</p>
+
+  <!-- Active UI -->
+  <div id="active" class="hidden" style="display:flex; flex-direction:column; gap:12px; flex:1; min-height:0;">
+    <input id="search" type="search" placeholder="Search applications…" autocomplete="off">
+    <div id="list" class="list"></div>
+    <button id="browse" class="primary">Find another app…</button>
+
+    <div id="excludedWrap" class="hidden">
+      <div class="section-title">Excluded now</div>
+      <div id="excluded" class="excluded"></div>
+    </div>
+  </div>
+
+  <!-- Inactive / unsupported -->
+  <div id="inactive" class="inactive hidden"></div>
+
+  <div id="toast" class="toast"></div>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+  let allApps = [];
+
+  function toast(msg) {
+    const t = $("toast");
+    t.textContent = msg;
+    t.classList.add("show");
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => t.classList.remove("show"), 2600);
+  }
+
+  function renderApps(filter) {
+    const list = $("list");
+    const f = (filter || "").trim().toLowerCase();
+    const apps = f ? allApps.filter(a => a.name.toLowerCase().includes(f)) : allApps;
+    list.innerHTML = "";
+    if (apps.length === 0) {
+      const d = document.createElement("div");
+      d.className = "empty";
+      d.textContent = allApps.length === 0 ? "No applications found." : "No matching applications.";
+      list.appendChild(d);
+      return;
+    }
+    for (const app of apps) {
+      const row = document.createElement("div");
+      row.className = "row";
+      row.innerHTML = '<span class="glyph">▸</span>';
+      const name = document.createElement("span");
+      name.className = "name";
+      name.textContent = app.name;
+      row.appendChild(name);
+      row.onclick = () => launch(app);
+      list.appendChild(row);
+    }
+  }
+
+  async function launch(app) {
+    // Mullvad-style warning: a running instance won't be moved out of the tunnel.
+    const ok = confirm(
+      "If " + app.name + " is already running, close it first — otherwise the new " +
+      "window may reuse the existing process and stay inside the tunnel.\n\nLaunch " +
+      app.name + " outside the tunnel?");
+    if (!ok) return;
+    try {
+      const msg = await window.stLaunch(app.exec);
+      toast(msg);
+      setTimeout(refreshExcluded, 600);
+    } catch (e) {
+      toast("" + e);
+    }
+  }
+
+  async function refreshExcluded() {
+    let procs = [];
+    try { procs = await window.stExcluded(); } catch (e) { return; }
+    const wrap = $("excludedWrap");
+    const box = $("excluded");
+    if (!procs || procs.length === 0) { wrap.classList.add("hidden"); return; }
+    wrap.classList.remove("hidden");
+    box.innerHTML = "";
+    for (const p of procs) {
+      const row = document.createElement("div");
+      row.className = "erow";
+      const name = document.createElement("span");
+      name.className = "name";
+      name.textContent = p.name || "?";
+      const pid = document.createElement("span");
+      pid.className = "pid";
+      pid.textContent = "pid " + p.pid;
+      const stop = document.createElement("button");
+      stop.className = "stop";
+      stop.textContent = "Stop";
+      stop.onclick = async () => {
+        try { toast(await window.stStopExcluding(p.pid)); }
+        catch (e) { toast("" + e); }
+        refreshExcluded();
+      };
+      row.append(name, pid, stop);
+      box.appendChild(row);
+    }
+  }
+
+  async function init() {
+    let st;
+    try { st = await window.stStatus(); } catch (e) { st = { active: false, message: "" + e }; }
+
+    if (!st.active || !st.hasLauncher) {
+      $("inactive").textContent = st.message || "Split tunneling is unavailable.";
+      $("inactive").classList.remove("hidden");
+      return;
+    }
+    $("active").classList.remove("hidden");
+
+    try { allApps = await window.stApps(); } catch (e) { allApps = []; }
+    renderApps("");
+    $("search").oninput = (e) => renderApps(e.target.value);
+
+    const browse = $("browse");
+    if (!st.hasPicker) { browse.classList.add("hidden"); }
+    browse.onclick = async () => {
+      try {
+        const msg = await window.stBrowseAndLaunch();
+        if (msg) { toast(msg); setTimeout(refreshExcluded, 600); }
+      } catch (e) { toast("" + e); }
+    };
+
+    refreshExcluded();
+    setInterval(refreshExcluded, 2000);
+  }
+
+  window.addEventListener("load", init);
+</script>
+</body>
+</html>
